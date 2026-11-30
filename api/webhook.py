@@ -385,13 +385,99 @@ def is_bot_button(text):
     return text in QUESTION_ALIASES or text == FPV_BUTTON or text.startswith("/start")
 
 
+# ---------- Щотижнева статистика ----------
+def kyiv_now():
+    try:
+        from zoneinfo import ZoneInfo
+        return datetime.now(ZoneInfo("Europe/Kyiv"))
+    except Exception:
+        return datetime.now(timezone(timedelta(hours=2)))
+
+
+def week_id(dt):
+    y, w, _ = dt.isocalendar()
+    return f"{y}-W{w:02d}"
+
+
+def stat(chat_id, *fields):
+    """Додає +1 до лічильників цього тижня. Поля типу 'asks', 'opt:БАМ', 'askh:18'."""
+    key = f"st:{chat_id}:{week_id(kyiv_now())}"
+    for f in fields:
+        redis("HINCRBY", key, f, 1)
+    redis("EXPIRE", key, 90 * 24 * 3600)
+    redis("SADD", "chats", chat_id)
+
+
+def stat_add(chat_id, field, value):
+    key = f"st:{chat_id}:{week_id(kyiv_now())}"
+    redis("HINCRBY", key, field, int(value))
+
+
+def _top(d, prefix, n=5, suffix=""):
+    items = sorted(((k[len(prefix):], int(v)) for k, v in d.items() if k.startswith(prefix)), key=lambda x: -x[1])
+    return ", ".join(f"{k}{suffix} — {v}" for k, v in items[:n]) or "—"
+
+
+def weekly_report(chat_id, dt):
+    """Звіт за тиждень, у який потрапляє дата dt."""
+    raw = redis("HGETALL", f"st:{chat_id}:{week_id(dt)}") or []
+    d = dict(zip(raw[0::2], raw[1::2]))
+    g = lambda k: int(d.get(k, 0))
+    monday = (dt - timedelta(days=dt.weekday())).date()
+    sunday = monday + timedelta(days=6)
+    members = tg("getChatMemberCount", {"chat_id": chat_id}).get("result", "?")
+    title = tg("getChat", {"chat_id": chat_id}).get("result", {}).get("title", chat_id)
+    asks, answers = g("asks"), g("answers")
+    lines = [
+        f"📊 Звіт «{title}» за {monday:%d.%m}–{sunday:%d.%m}",
+        "",
+        f"👥 Учасників зараз: {members}  (прийшло {g('join')}, пішло {g('leave')})",
+        "",
+        f"❓ Питань «Їду на район»: {asks}",
+        f"   Хто питав найчастіше: {_top(d, 'asker:')}",
+        f"   Години: {_top(d, 'askh:', suffix=':00')}",
+        "",
+        f"✅ Людей відповіло: {answers}"
+        + (f"  (в середньому {answers / asks:.1f} на питання)" if asks else ""),
+    ]
+    if g("first_cnt"):
+        lines.append(f"   Перша відповідь в середньому через {round(g('first_sum') / g('first_cnt') / 60, 1)} хв")
+    lines += [
+        f"   🟢 Тихо: {g('opt:Тихо')}",
+        f"   🔴 Сектори: {_top({k: v for k, v in d.items() if k[4:] not in YELLOW and k != 'opt:Тихо'}, 'opt:', n=10)}",
+        f"   🔵 Напрямки: {_top({k: v for k, v in d.items() if k[4:] in YELLOW}, 'opt:')}",
+        "",
+        f"‼️ Сигналів «ФПВ на районі»: {g('fpv')}",
+        f"   Де: {_top(d, 'fpvp:', n=10)}",
+        f"   Години: {_top(d, 'fpvh:', suffix=':00')}",
+        f"   Хто повідомляв: {_top(d, 'fpvw:')}",
+    ]
+    return "\n".join(lines)
+
+
+def report_targets(chat_id):
+    """Кому надсилати звіт: власнику групи (якщо він відкрив бота в особистих)."""
+    admins = tg("getChatAdministrators", {"chat_id": chat_id}).get("result", [])
+    return [a["user"]["id"] for a in admins if a.get("status") == "creator"]
+
+
+def send_weekly(dt):
+    for chat in redis("SMEMBERS", "chats") or []:
+        text = weekly_report(int(chat), dt)
+        for uid in report_targets(int(chat)):
+            tg("sendMessage", {"chat_id": uid, "text": text})
+
+
 def process(update):
     msg = update.get("message")
     # Прибираємо службові повідомлення «X приєднався / вийшов / додав Y»
     if msg and ("new_chat_members" in msg or "left_chat_member" in msg):
         tg("deleteMessage", {"chat_id": msg["chat"]["id"], "message_id": msg["message_id"]})
+        if "left_chat_member" in msg:
+            stat(msg["chat"]["id"], "leave")
         # Новим учасникам одразу показуємо кнопку
         if "new_chat_members" in msg:
+            stat(msg["chat"]["id"], *["join" for u in msg["new_chat_members"] if not u.get("is_bot")])
             refresh_button(msg["chat"]["id"])
             for user in msg["new_chat_members"]:
                 if not user.get("is_bot"):
@@ -408,6 +494,23 @@ def process(update):
         if in_bot_topic and not is_bot_button((msg.get("text") or "").strip()) and not is_admin(msg["chat"]["id"], msg):
             tg("deleteMessage", {"chat_id": msg["chat"]["id"], "message_id": msg["message_id"]})
             return
+    # Особисті повідомлення боту: /start і /report для власника
+    if msg and msg.get("chat", {}).get("type") == "private":
+        text = (msg.get("text") or "").strip()
+        uid = msg["chat"]["id"]
+        if text.startswith("/report"):
+            sent_any = False
+            for chat in redis("SMEMBERS", "chats") or []:
+                if uid in report_targets(int(chat)):
+                    tg("sendMessage", {"chat_id": uid, "text": weekly_report(int(chat), kyiv_now())})
+                    sent_any = True
+            if not sent_any:
+                tg("sendMessage", {"chat_id": uid, "text": "Звіти доступні лише власнику групи."})
+        else:
+            tg("sendMessage", {"chat_id": uid, "text":
+                "Привіт! Якщо ви власник групи, сюди щопонеділка о 9:00 приходитиме звіт за минулий тиждень.\n"
+                "/report — звіт за поточний тиждень."})
+        return
     if msg and "text" in msg:
         text = msg["text"].strip()
         chat_id = msg["chat"]["id"]
@@ -463,6 +566,7 @@ def process(update):
                 })
             if sent.get("ok"):
                 remember_poll(chat_id, sent["result"]["message_id"])
+                stat(chat_id, "asks", f"asker:{full_name(msg['from'])}", f"askh:{kyiv_now():%H}")
         cleanup(chat_id)
         return
 
@@ -485,7 +589,12 @@ def process(update):
             tg("answerCallbackQuery", {"callback_query_id": call["id"], "text": "Скасовано"})
             return
         place = OPTIONS[int(choice)]
-        tg("sendMessage", {"chat_id": chat_id, "text": f"‼️‼️‼️ ФПВ ({place}) {now_kyiv()}\nПовідомляє: {full_name(call['from'])}"})
+        # Ім'я того, хто повідомив, — посилання на його профіль
+        import html
+        who = f'<a href="tg://user?id={call["from"]["id"]}">{html.escape(full_name(call["from"]))}</a>'
+        tg("sendMessage", {"chat_id": chat_id, "parse_mode": "HTML",
+                           "text": f"‼️‼️‼️ ФПВ ({html.escape(place)}) {now_kyiv()}\nПовідомляє: {who}"})
+        stat(chat_id, "fpv", f"fpvp:{place}", f"fpvh:{kyiv_now():%H}", f"fpvw:{full_name(call['from'])}")
         tg("answerCallbackQuery", {"callback_query_id": call["id"], "text": "Групу попереджено"})
         return
     # Кнопка «Зрозуміло» під привітанням
@@ -506,7 +615,19 @@ def process(update):
         name = full_name(call["from"])
 
         old = answers.get(name, set())
+        nobody_before = not answers
         new = choose(old, idx)
+        mchat = message["chat"]["id"]
+        if new and not old:
+            stat(mchat, "answers")
+            if nobody_before:
+                # Скільки часу минуло від питання до першої відповіді
+                ts = redis("ZSCORE", f"polls:{mchat}", message["message_id"])
+                if ts:
+                    stat_add(mchat, "first_sum", time.time() - float(ts))
+                    stat(mchat, "first_cnt")
+        for i in sorted(new - old):
+            stat(mchat, f"opt:{OPTIONS[i]}")
         if new:
             answers[name] = new
         else:
@@ -559,6 +680,9 @@ class handler(BaseHTTPRequestHandler):
         # Адрес .../api/webhook?cleanup=1 — почистить старые вопросы во всех чатах
         if "cleanup" in self.path:
             cleanup_all()
+        # Адреса .../api/webhook?weekly=1 — надіслати звіт за минулий тиждень
+        if "weekly" in self.path:
+            send_weekly(kyiv_now() - timedelta(days=1))
         body = "Бот працює"
         # Адреса .../api/webhook?debug=1 — перевірка бази (секретів не показує)
         if "debug" in self.path:
