@@ -1,0 +1,14 @@
+# Щопонеділка близько 9:00 за Києвом бот надсилає власнику групи звіт за минулий тиждень.
+# Покладіть файл у репозиторій за шляхом: .github/workflows/weekly.yml
+name: weekly-report
+
+on:
+  schedule:
+    - cron: "7 7 * * 1"
+  workflow_dispatch:
+
+jobs:
+  report:
+    runs-on: ubuntu-latest
+    steps:
+      - run: curl -fsS "https://5hatalert.vercel.app/api/webhook?weekly=1"
