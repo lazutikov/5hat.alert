@@ -441,7 +441,10 @@ def weekly_report(chat_id, dt):
         + (f"  (в середньому {answers / asks:.1f} на питання)" if asks else ""),
     ]
     if g("first_cnt"):
-        lines.append(f"   Перша відповідь в середньому через {round(g('first_sum') / g('first_cnt') / 60, 1)} хв")
+        sec = round(g("first_sum") / g("first_cnt"))
+        mins, secs = divmod(sec, 60)
+        when = f"{mins} хв {secs} с" if mins else f"{secs} с"
+        lines.append(f"   Перша відповідь в середньому через {when}")
     lines += [
         f"   🟢 Тихо: {g('opt:Тихо')}",
         f"   🔴 Сектори: {_top({k: v for k, v in d.items() if k[4:] not in YELLOW and k != 'opt:Тихо'}, 'opt:', n=10)}",
