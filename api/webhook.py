@@ -471,20 +471,58 @@ def send_weekly(dt):
             tg("sendMessage", {"chat_id": uid, "text": text})
 
 
+def is_member_status(m):
+    st = m.get("status")
+    return st in ("creator", "administrator", "member") or (st == "restricted" and m.get("is_member"))
+
+
+def first_time(key):
+    """True лише один раз за хвилину — щоб не рахувати двічі, коли приходять обидва оновлення."""
+    if not REDIS_URL:
+        return True
+    return redis("SET", key, "1", "NX", "EX", 60) == "OK"
+
+
+def on_join(chat_id, user):
+    if not first_time(f"seen:join:{chat_id}:{user['id']}"):
+        return
+    stat(chat_id, "join")
+    refresh_button(chat_id)
+    send_welcome(chat_id, user)
+
+
+def on_leave(chat_id, user):
+    if not first_time(f"seen:leave:{chat_id}:{user['id']}"):
+        return
+    stat(chat_id, "leave")
+
+
 def process(update):
+    # Вступ і вихід учасників. Telegram у великих групах часто НЕ надсилає службових
+    # повідомлень «X приєднався», тому надійніше рахувати за оновленнями chat_member.
+    cm = update.get("chat_member")
+    if cm:
+        chat_id = cm["chat"]["id"]
+        user = cm["new_chat_member"]["user"]
+        was = is_member_status(cm["old_chat_member"])
+        now = is_member_status(cm["new_chat_member"])
+        if not user.get("is_bot") and was != now:
+            if now:
+                on_join(chat_id, user)
+            else:
+                on_leave(chat_id, user)
+        return
+
     msg = update.get("message")
     # Прибираємо службові повідомлення «X приєднався / вийшов / додав Y»
     if msg and ("new_chat_members" in msg or "left_chat_member" in msg):
-        tg("deleteMessage", {"chat_id": msg["chat"]["id"], "message_id": msg["message_id"]})
-        if "left_chat_member" in msg:
-            stat(msg["chat"]["id"], "leave")
-        # Новим учасникам одразу показуємо кнопку
-        if "new_chat_members" in msg:
-            stat(msg["chat"]["id"], *["join" for u in msg["new_chat_members"] if not u.get("is_bot")])
-            refresh_button(msg["chat"]["id"])
-            for user in msg["new_chat_members"]:
-                if not user.get("is_bot"):
-                    send_welcome(msg["chat"]["id"], user)
+        chat_id = msg["chat"]["id"]
+        tg("deleteMessage", {"chat_id": chat_id, "message_id": msg["message_id"]})
+        if "left_chat_member" in msg and not msg["left_chat_member"].get("is_bot"):
+            on_leave(chat_id, msg["left_chat_member"])
+        for user in msg.get("new_chat_members", []):
+            if not user.get("is_bot"):
+                on_join(chat_id, user)
         return
     # Учасникам писати текст не можна: усе, крім натискань кнопок, бот видаляє.
     # Якщо є теми — тільки в темі бота, в інших темах (наприклад «Чат») писати можна.
