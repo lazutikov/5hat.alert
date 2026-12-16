@@ -48,7 +48,12 @@ OPTIONS = [
     "БАМ",
     "На Жуки",
     "На Олексіївку",
+    "Тихо +-",  # додано в кінець, щоб не зламати кнопки під старими питаннями
 ]
+
+# «Тихо +-» — жовтий варіант, стоїть одразу під зеленим «Тихо»
+QUIET_MAYBE = "Тихо +-"
+QUIET = {0, OPTIONS.index(QUIET_MAYBE)}
 
 # Напрямки, куди полетів (сині кнопки)
 YELLOW = {"На Жуки", "На Олексіївку"}
@@ -57,6 +62,8 @@ YELLOW = {"На Жуки", "На Олексіївку"}
 def mark_of(i):
     if i == 0:
         return "🟢"
+    if OPTIONS[i] == QUIET_MAYBE:
+        return "🟡"
     return "🔵" if OPTIONS[i] in YELLOW else "🔴"
 # Стара кнопка (російською) теж спрацює, поки у всіх не оновиться клавіатура
 QUESTION_ALIASES = {QUESTION, "Іду на район. Запитати про обстановку", "Як обстановка?", "Как обстановка?"}
@@ -77,10 +84,11 @@ def answers_kb(answers=None):
     # Без кольорової заливки (на iOS вона погано читається) — колір позначаємо значком
     btns = [{"text": f"{mark_of(i)} {opt}", "callback_data": f"v:{i}"}
             for i, opt in enumerate(OPTIONS)]
-    red = [b for b, o in zip(btns, OPTIONS) if o not in YELLOW][1:]
+    quiet_maybe = btns[OPTIONS.index(QUIET_MAYBE)]
+    red = [b for i, (b, o) in enumerate(zip(btns, OPTIONS)) if o not in YELLOW and i not in QUIET]
     yellow = [b for b, o in zip(btns, OPTIONS) if o in YELLOW]
-    # «Тихо» — окремим рядком, червоні — по два в рядку, сині — останнім рядком
-    rows = [[btns[0]]] + [red[i:i + 2] for i in range(0, len(red), 2)] + [yellow]
+    # «Тихо», під ним «Тихо +-», червоні — по два в рядку, сині — останнім рядком
+    rows = [[btns[0]], [quiet_maybe]] + [red[i:i + 2] for i in range(0, len(red), 2)] + [yellow]
     return {"inline_keyboard": rows}
 
 
@@ -261,7 +269,10 @@ def render(header, answers):
     """answers: {ім'я: {номери обраних варіантів}}"""
     blocks = [header]
     # Показуємо лише варіанти, на які хтось відповів — так повідомлення коротше
-    for i, opt in enumerate(OPTIONS):
+    # Порядок як у кнопках: «Тихо», «Тихо +-», далі решта
+    order = [0, OPTIONS.index(QUIET_MAYBE)] + [i for i in range(len(OPTIONS)) if i not in QUIET]
+    for i in order:
+        opt = OPTIONS[i]
         names = [n for n, picked in answers.items() if i in picked]
         if names:
             mark = mark_of(i)
@@ -297,10 +308,11 @@ def choose(picked, idx):
     if idx in picked:
         picked.discard(idx)
         return picked
-    if idx == 0:
-        return {0}
-    picked.discard(0)
-    same_group = YELLOW if OPTIONS[idx] in YELLOW else set(OPTIONS[1:]) - YELLOW
+    if idx in QUIET:
+        return {idx}
+    picked -= QUIET
+    places = {o for i, o in enumerate(OPTIONS) if i not in QUIET} - YELLOW
+    same_group = YELLOW if OPTIONS[idx] in YELLOW else places
     picked = {i for i in picked if OPTIONS[i] not in same_group}
     picked.add(idx)
     return picked
@@ -323,7 +335,7 @@ def welcome_text(name):
 
 def fpv_picker_kb(user_id):
     """Вибір місця для «ФПВ на районі» — ті самі сектори, що й під питанням."""
-    places = [(i, o) for i, o in enumerate(OPTIONS) if i != 0 and o not in YELLOW]
+    places = [(i, o) for i, o in enumerate(OPTIONS) if i not in QUIET and o not in YELLOW]
     btns = [{"text": f"🔴 {o}", "callback_data": f"f:{i}:{user_id}"} for i, o in places]
     rows = [btns[i:i + 2] for i in range(0, len(btns), 2)]
     rows.append([{"text": "Скасувати", "callback_data": f"f:x:{user_id}"}])
@@ -399,8 +411,24 @@ def week_id(dt):
     return f"{y}-W{w:02d}"
 
 
+# Кількість учасників на початок тижня, відома вручну (до того, як бот почав її запам'ятовувати)
+MEMBER_SEED = {"2026-W49": 160}
+
+
+def remember_members(chat_id, week):
+    """Запам'ятовує кількість учасників на початок тижня (один раз за тиждень)."""
+    key = f"mc:{chat_id}:{week}"
+    if redis("GET", key) is None:
+        count = MEMBER_SEED.get(week)
+        if count is None:
+            count = tg("getChatMemberCount", {"chat_id": chat_id}).get("result")
+        if count is not None:
+            redis("SET", key, count, "NX", "EX", 120 * 24 * 3600)
+
+
 def stat(chat_id, *fields):
     """Додає +1 до лічильників цього тижня. Поля типу 'asks', 'opt:БАМ', 'askh:18'."""
+    remember_members(chat_id, week_id(kyiv_now()))
     key = f"st:{chat_id}:{week_id(kyiv_now())}"
     for f in fields:
         redis("HINCRBY", key, f, 1)
@@ -426,12 +454,21 @@ def weekly_report(chat_id, dt):
     monday = (dt - timedelta(days=dt.weekday())).date()
     sunday = monday + timedelta(days=6)
     members = tg("getChatMemberCount", {"chat_id": chat_id}).get("result", "?")
+    # Зміна за тиждень: від кількості на початку тижня до кількості на початку наступного (або зараз)
+    week = week_id(dt)
+    start = redis("GET", f"mc:{chat_id}:{week}") or MEMBER_SEED.get(week)
+    end = redis("GET", f"mc:{chat_id}:{week_id(dt + timedelta(days=7))}")
+    end = int(end) if end is not None else members
+    delta = ""
+    if start is not None and isinstance(end, int):
+        diff = end - int(start)
+        delta = f"\n   За тиждень: {'+' if diff >= 0 else ''}{diff}  ({int(start)} → {end})"
     title = tg("getChat", {"chat_id": chat_id}).get("result", {}).get("title", chat_id)
     asks, answers = g("asks"), g("answers")
     lines = [
         f"📊 Звіт «{title}» за {monday:%d.%m}–{sunday:%d.%m}",
         "",
-        f"👥 Учасників зараз: {members}  (прийшло {g('join')}, пішло {g('leave')})",
+        f"👥 Учасників зараз: {members}  (прийшло {g('join')}, пішло {g('leave')}){delta}",
         "",
         f"❓ Питань «Їду на район»: {asks}",
         f"   Хто питав найчастіше: {_top(d, 'asker:')}",
@@ -447,7 +484,8 @@ def weekly_report(chat_id, dt):
         lines.append(f"   Перша відповідь в середньому через {when}")
     lines += [
         f"   🟢 Тихо: {g('opt:Тихо')}",
-        f"   🔴 Сектори: {_top({k: v for k, v in d.items() if k[4:] not in YELLOW and k != 'opt:Тихо'}, 'opt:', n=10)}",
+        f"   🟡 Тихо +-: {g('opt:' + QUIET_MAYBE)}",
+        f"   🔴 Сектори: {_top({k: v for k, v in d.items() if k[4:] not in YELLOW and k[4:] not in ('Тихо', QUIET_MAYBE)}, 'opt:', n=10)}",
         f"   🔵 Напрямки: {_top({k: v for k, v in d.items() if k[4:] in YELLOW}, 'opt:')}",
         "",
         f"‼️ Сигналів «ФПВ на районі»: {g('fpv')}",
@@ -466,6 +504,7 @@ def report_targets(chat_id):
 
 def send_weekly(dt):
     for chat in redis("SMEMBERS", "chats") or []:
+        remember_members(int(chat), week_id(kyiv_now()))
         text = weekly_report(int(chat), dt)
         for uid in report_targets(int(chat)):
             tg("sendMessage", {"chat_id": uid, "text": text})
